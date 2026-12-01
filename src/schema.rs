@@ -12,8 +12,7 @@
 //! data - which is the intended, safer failure mode.
 use tokio_postgres::Client;
 
-/// Staging tables truncated at the start of every load, in no particular
-/// order (they have no FK relationships to each other).
+/// Staging table templates, in no particular order (no FK relationships).
 pub const STAGING_TABLES: &[&str] = &[
     "staging_authors",
     "staging_books",
@@ -157,4 +156,45 @@ pub async fn ensure(client: &Client) -> Result<(), tokio_postgres::Error> {
     client.batch_execute(CREATE_STAGING_TABLES_SQL).await?;
     client.batch_execute(ENSURE_UNIQUE_INDEXES_SQL).await?;
     Ok(())
+}
+
+/// Clone only staging tables into a private schema. The generated schema
+/// name is derived exclusively from the database's bigint run ID.
+pub async fn create_run_staging(
+    client: &Client,
+    run_id: i64,
+) -> Result<String, tokio_postgres::Error> {
+    let schema = format!("library_staging_{run_id}");
+    let mut sql = format!("CREATE SCHEMA \"{schema}\";");
+    for table in STAGING_TABLES {
+        sql.push_str(&format!(
+            "CREATE UNLOGGED TABLE \"{schema}\".{table} (LIKE {table});"
+        ));
+    }
+    client.batch_execute(&sql).await?;
+    Ok(schema)
+}
+
+pub async fn use_run_staging(
+    tx: &deadpool_postgres::Transaction<'_>,
+    schema: &str,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute(
+        "SELECT set_config('search_path', quote_ident($1) || ', ' || current_setting('search_path'), true)",
+        &[&schema],
+    )
+    .await?;
+    Ok(())
+}
+
+pub async fn drop_run_staging(client: &Client, schema: &str) -> Result<(), tokio_postgres::Error> {
+    // Only remove our known tables (no CASCADE onto unexpected dependents).
+    let tables = STAGING_TABLES
+        .iter()
+        .map(|table| format!("\"{schema}\".{table}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    client
+        .batch_execute(&format!("DROP TABLE {tables}; DROP SCHEMA \"{schema}\";"))
+        .await
 }
