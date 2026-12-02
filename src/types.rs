@@ -31,7 +31,7 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Per-thread counters of "soft" data fixes applied while converting rows
-/// (truncations, sentinel dates). A dump file is parsed on a single blocking
+/// (truncations, sentinel dates, clamped positions). A dump file is parsed on a single blocking
 /// thread, so the producer reads them once per file with
 /// [`take_row_counters`] and logs a summary instead of one line per row.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -42,10 +42,17 @@ pub struct RowCounters {
     pub zero_dates: u64,
     /// Other unparseable dates replaced by the sentinel date.
     pub bad_dates: u64,
+    /// Series positions above the SMALLINT maximum after taking the magnitude.
+    pub clamped_sequence_positions: u64,
 }
 
 thread_local! {
-    static ROW_COUNTERS: Cell<RowCounters> = const { Cell::new(RowCounters { truncated: 0, zero_dates: 0, bad_dates: 0 }) };
+    static ROW_COUNTERS: Cell<RowCounters> = const { Cell::new(RowCounters {
+        truncated: 0,
+        zero_dates: 0,
+        bad_dates: 0,
+        clamped_sequence_positions: 0,
+    }) };
 }
 
 /// Max number of per-row warnings (per thread/file) before only counting.
@@ -609,7 +616,12 @@ impl Staged for SequenceInfo {
     fn to_row(&self) -> Result<Vec<Val>, ParseError> {
         let book_id = conv_i32(self.book_id, "SequenceInfo", "book_id")?;
         let sequence_id = conv_i32(self.sequence_id, "SequenceInfo", "sequence_id")?;
-        let position = conv_i16(self.position, "SequenceInfo", "position")?;
+        // The parser already took the magnitude. Saturate above SMALLINT
+        // rather than using zero, which would sort these books first.
+        let position = i16::try_from(self.position).unwrap_or_else(|_| {
+            bump(|c| c.clamped_sequence_positions += 1);
+            i16::MAX
+        });
         Ok(vec![
             Val::I32(book_id),
             Val::I32(sequence_id),
@@ -1205,6 +1217,40 @@ mod tests {
         assert_eq!(
             info.position, 2,
             "negative dump positions are stored as their absolute value"
+        );
+        assert!(matches!(
+            info.to_row().unwrap().as_slice(),
+            [_, _, Val::I16(2)]
+        ));
+    }
+
+    #[test]
+    fn sequence_info_clamps_large_positions_without_skipping() {
+        take_row_counters();
+        for (raw, clamped_count) in [("32767", 0), ("-32768", 1), ("2001000", 1), ("-2001000", 1)] {
+            let sql = format!("INSERT INTO `libseq` VALUES (10,3,{raw});");
+            let row = first_row(&sql);
+            let values = SequenceInfo::from_vec_expression(&row)
+                .unwrap()
+                .to_row()
+                .unwrap();
+            assert!(matches!(
+                values.as_slice(),
+                [Val::I32(10), Val::I32(3), Val::I16(i16::MAX)]
+            ));
+            assert_eq!(
+                take_row_counters().clamped_sequence_positions,
+                clamped_count
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_info_still_rejects_non_integer_positions() {
+        let row = first_row("INSERT INTO `libseq` VALUES (10,3,'2001000');");
+        assert_eq!(
+            SequenceInfo::from_vec_expression(&row).unwrap_err().field,
+            "position"
         );
     }
 
