@@ -1,10 +1,12 @@
-use library_updater::merge::{MergeStep, Params, MERGE_PLAN};
+use library_updater::merge::{
+    link_retention_sql, MergeStep, Params, BOOK_RETENTION_SQL, MERGE_PLAN,
+};
 use library_updater::schema;
 use library_updater::updater::{check_live_books, check_resolved_links, check_staging_ratio};
 use testcontainers_modules::postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{types::ToSql, Client, NoTls};
 
 const SCHEMA_SQL: &str = "
 CREATE TABLE sources (
@@ -95,8 +97,12 @@ const OTHER_SOURCE_ID: i16 = 2;
 /// creating the staging tables and additive unique indexes, exactly as it
 /// would on a real deployment.
 async fn setup() -> (ContainerAsync<postgres::Postgres>, Client) {
+    setup_with_postgres("16-alpine").await
+}
+
+async fn setup_with_postgres(tag: &str) -> (ContainerAsync<postgres::Postgres>, Client) {
     let container = postgres::Postgres::default()
-        .with_tag("16-alpine")
+        .with_tag(tag)
         .start()
         .await
         .expect("failed to start postgres container");
@@ -186,6 +192,27 @@ async fn changing_language_filter_cannot_hide_previous_live_books() {
 }
 
 #[tokio::test]
+async fn retention_counts_latest_rows_before_filtering_and_scopes_previous_books() {
+    let (_container, client) = setup().await;
+    client.batch_execute(
+        "INSERT INTO books (source, remote_id, title, lang, file_type, uploaded, is_deleted) VALUES
+             (1, 1, 'removed', 'ru', 'fb2', '2020-01-01', false),
+             (1, 2, 'kept', 'en', 'fb2', '2020-01-01', false),
+             (1, 3, 'deleted', 'ru', 'fb2', '2020-01-01', true),
+             (2, 4, 'other source', 'ru', 'fb2', '2020-01-01', false);
+         INSERT INTO staging_books (remote_id, lang, is_deleted) VALUES
+             (1, 'ru', false), (1, 'en', false),
+             (2, 'ru', true), (2, 'ru', false),
+             (3, 'ru', false), (3, 'ru', true),
+             (5, 'ru', false), (5, 'ru', false), (NULL, 'ru', false);",
+    ).await.unwrap();
+    assert_eq!(
+        retention_counts(&client, BOOK_RETENTION_SQL, &[&SOURCE_ID, &allowed_langs()]).await,
+        (2, 2, 1)
+    );
+}
+
+#[tokio::test]
 async fn unresolved_links_fail_guard_even_when_raw_pair_count_matches() {
     let (_container, mut client) = setup().await;
     stage_book(&client, 1, "Book", "ru").await;
@@ -213,6 +240,184 @@ async fn unresolved_links_fail_guard_even_when_raw_pair_count_matches() {
     );
     tx.rollback().await.unwrap();
     assert_eq!(count(&client, "book_authors").await, 1);
+}
+
+async fn retention_counts(
+    client: &impl tokio_postgres::GenericClient,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+) -> (i64, i64, i64) {
+    let row = client.query_one(sql, params).await.unwrap();
+    (row.get(0), row.get(1), row.get(2))
+}
+
+async fn explain(
+    client: &impl tokio_postgres::GenericClient,
+    label: &str,
+    sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+    analyze: bool,
+) -> String {
+    let prefix = if analyze {
+        "EXPLAIN (ANALYZE, TIMING OFF, SUMMARY ON)"
+    } else {
+        "EXPLAIN"
+    };
+    let plan = client
+        .query(&format!("{prefix} {sql}"), params)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get::<_, &str>(0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    println!("{label}:\n{plan}");
+    plan
+}
+
+// Baselines for the catalog-scale regression. Never execute the old book query
+// to completion at this size: its correlated CTE scan can take many minutes.
+const OLD_BOOK_RETENTION_SQL: &str = "
+    WITH latest AS (
+        SELECT DISTINCT ON (remote_id) remote_id, lang, is_deleted FROM staging_books
+        WHERE remote_id IS NOT NULL ORDER BY remote_id, ctid DESC
+    ), next_live AS (SELECT remote_id FROM latest WHERE NOT is_deleted AND lang = ANY($2::text[])),
+    live AS (SELECT remote_id FROM books WHERE source = $1 AND NOT is_deleted)
+    SELECT (SELECT COUNT(*) FROM next_live), COUNT(*),
+           COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM next_live n WHERE n.remote_id = live.remote_id))
+    FROM live";
+
+#[tokio::test]
+async fn retention_plans_at_catalog_scale() {
+    let (_container, mut client) = setup_with_postgres("17-alpine").await;
+    let tx = client.transaction().await.unwrap();
+    tx.batch_execute(
+        "SET LOCAL work_mem = '256MB';
+         SET LOCAL max_parallel_workers_per_gather = 0;
+         SET LOCAL jit = off;
+         SET LOCAL statement_timeout = '60s';
+         INSERT INTO books (id, source, remote_id, title, lang, file_type, uploaded, is_deleted)
+             SELECT i, CASE WHEN i > 800000 THEN 2 ELSE 1 END, i,
+                    'Book ' || i, 'ru', 'fb2', '2020-01-01', i > 624000 AND i <= 800000
+             FROM generate_series(1, 810000) AS g(i);
+         INSERT INTO staging_books (remote_id, lang, is_deleted)
+             SELECT i, CASE WHEN i % 4 = 0 THEN 'en' ELSE 'ru' END, false
+             FROM generate_series(20001, 900000) AS g(i);
+         ANALYZE books;
+         ANALYZE staging_books;
+         INSERT INTO authors (id, source, remote_id, first_name, last_name)
+             SELECT i, 1, i, 'First', 'Last' FROM generate_series(1, 1000) AS g(i);
+         INSERT INTO genres (id, source, remote_id, code, description, meta)
+             SELECT i, 1, i, i::text, 'Genre', 'Meta' FROM generate_series(1, 1000) AS g(i);
+         INSERT INTO sequences (id, source, remote_id, name)
+             SELECT i, 1, i, 'Sequence' FROM generate_series(1, 1000) AS g(i);",
+    )
+    .await
+    .unwrap();
+    let langs = allowed_langs();
+    let book_params: &[&(dyn ToSql + Sync)] = &[&SOURCE_ID, &langs];
+    explain(
+        &tx,
+        "books before",
+        OLD_BOOK_RETENTION_SQL,
+        book_params,
+        false,
+    )
+    .await;
+    // Measure a safe lower bound for the old statement; isolate cancellation
+    // in a savepoint so it cannot abort the benchmark transaction.
+    tx.batch_execute("SAVEPOINT before_timeout; SET LOCAL statement_timeout = '3s'")
+        .await
+        .unwrap();
+    let err = tx
+        .query_one(OLD_BOOK_RETENTION_SQL, book_params)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code(),
+        Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
+    );
+    println!("books before: statement_timeout after 3 s");
+    tx.batch_execute("ROLLBACK TO SAVEPOINT before_timeout; RELEASE SAVEPOINT before_timeout")
+        .await
+        .unwrap();
+
+    let plan = explain(&tx, "books after", BOOK_RETENTION_SQL, book_params, true).await;
+    assert!(plan.contains("Hash Full Join") || plan.contains("Merge Full Join"));
+    assert!(!plan.contains("SubPlan") && !plan.contains("CTE Scan"));
+    assert_eq!(
+        retention_counts(&tx, BOOK_RETENTION_SQL, book_params).await,
+        (660000, 624000, 171000)
+    );
+
+    let link_params: &[&(dyn ToSql + Sync)] = &[&SOURCE_ID];
+    let soft_delete = MERGE_PLAN
+        .iter()
+        .find(|step| step.name == "books soft-delete removed")
+        .unwrap();
+    let plan = explain(
+        &tx,
+        "books soft-delete",
+        soft_delete.sql,
+        link_params,
+        false,
+    )
+    .await;
+    assert!(plan.contains("Anti Join"));
+    assert!(!plan.contains("SubPlan") && !plan.contains("CTE Scan"));
+
+    for (table, relation, positional) in [
+        ("book_authors", "author", false),
+        ("book_genres", "genre", false),
+        ("translations", "author", true),
+        ("book_sequences", "sequence", true),
+    ] {
+        let (position_column, position_value) = if positional {
+            (", position", ", 1")
+        } else {
+            ("", "")
+        };
+        tx.batch_execute(&format!(
+            "INSERT INTO {table} (book, {relation}{position_column})
+             SELECT i, i % 1000 + 1{position_value} FROM generate_series(1, 810000) AS g(i);
+             CREATE TEMP TABLE d_{table} ON COMMIT DROP AS
+             SELECT i AS book, i % 1000 + 1 AS {relation} FROM generate_series(20001, 800000) AS g(i) WHERE i % 4 <> 0;
+             CREATE INDEX ON d_{table} (book, {relation});
+             ANALYZE d_{table}; ANALYZE {table};"
+        )).await.unwrap();
+        let old_sql = format!(
+            "SELECT (SELECT COUNT(*) FROM pg_temp.d_{table}), COUNT(*),
+                    COUNT(*) FILTER (WHERE NOT EXISTS (
+                        SELECT 1 FROM pg_temp.d_{table} d WHERE d.book = t.book AND d.{relation} = t.{relation}
+                    ))
+             FROM {table} t JOIN books b ON b.id = t.book WHERE b.source = $1"
+        );
+        explain(&tx, &format!("{table} before"), &old_sql, link_params, true).await;
+        let sql = link_retention_sql(table, relation);
+        let plan = explain(&tx, &format!("{table} after"), &sql, link_params, true).await;
+        assert!(!plan.contains("SubPlan") && !plan.contains("CTE Scan"));
+        assert_eq!(
+            retention_counts(&tx, &sql, link_params).await,
+            (585000, 800000, 215000)
+        );
+
+        // These DELETE steps already use a top-level anti-join; keep them as-is
+        // and check their plans without executing the deletes.
+        let delete = MERGE_PLAN
+            .iter()
+            .find(|step| step.name == format!("{table} hard-delete removed"))
+            .unwrap();
+        let plan = explain(
+            &tx,
+            &format!("{table} delete"),
+            delete.sql,
+            link_params,
+            false,
+        )
+        .await;
+        assert!(plan.contains("Anti Join"));
+        assert!(!plan.contains("SubPlan") && !plan.contains("CTE Scan"));
+    }
 }
 
 async fn count(client: &Client, table: &str) -> i64 {

@@ -903,19 +903,12 @@ pub async fn check_live_books(
     min_ratio: f64,
     allow_mass_delete: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Latest staged row wins, exactly as in the books upsert. Do not filter
-    // the live denominator with the *new* language list.
-    let counts = tx.query_one(
-        "WITH latest AS (
-            SELECT DISTINCT ON (remote_id) remote_id, lang, is_deleted FROM staging_books
-            WHERE remote_id IS NOT NULL ORDER BY remote_id, ctid DESC
-         ), next_live AS (SELECT remote_id FROM latest WHERE NOT is_deleted AND lang = ANY($2::text[])),
-         live AS (SELECT remote_id FROM books WHERE source = $1 AND NOT is_deleted)
-         SELECT (SELECT COUNT(*) FROM next_live), COUNT(*),
-                COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM next_live n WHERE n.remote_id = live.remote_id))
-         FROM live",
-        &[&source_id, &allowed_langs],
-    ).await?;
+    let counts = tx
+        .query_one(
+            crate::merge::BOOK_RETENTION_SQL,
+            &[&source_id, &allowed_langs],
+        )
+        .await?;
     if let Err(err) = check_retention(
         "books",
         counts.get(0),
@@ -941,22 +934,14 @@ pub async fn check_resolved_links(
     relation: &str,
     min_ratio: f64,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    assert!(matches!(
-        (table, relation),
-        ("book_authors", "author")
-            | ("book_genres", "genre")
-            | ("translations", "author")
-            | ("book_sequences", "sequence")
-    ));
     // Executed before each link upsert, so newly added links cannot inflate
     // the old count and mask deletion of the pre-existing links.
-    let counts = tx.query_one(&format!(
-        "SELECT (SELECT COUNT(*) FROM pg_temp.d_{table}), COUNT(*),
-                COUNT(*) FILTER (WHERE NOT EXISTS (
-                    SELECT 1 FROM pg_temp.d_{table} d WHERE d.book = t.book AND d.{relation} = t.{relation}
-                ))
-         FROM {table} t JOIN books b ON b.id = t.book WHERE b.source = $1"
-    ), &[&source_id]).await?;
+    let counts = tx
+        .query_one(
+            &crate::merge::link_retention_sql(table, relation),
+            &[&source_id],
+        )
+        .await?;
     check_retention(
         table,
         counts.get(0),
