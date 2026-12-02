@@ -734,6 +734,13 @@ where
             counters.bad_dates
         );
     }
+    if counters.clamped_sequence_positions > 0 {
+        log::warn!(
+            "{file_name}: {} row(s) had series positions clamped to {}",
+            counters.clamped_sequence_positions,
+            i16::MAX,
+        );
+    }
 
     if skipped > 0 {
         log::error!(
