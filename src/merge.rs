@@ -42,6 +42,44 @@ pub struct MergeStep {
     pub params: Params,
 }
 
+// Take the latest staged row before applying the language and deletion filters,
+// exactly as in the books upsert. Both inputs are unique by remote_id, so one
+// full join can count incoming, previous, and removed books without a subplan
+// inside an aggregate filter (which could rescan the staged set per live book).
+pub const BOOK_RETENTION_SQL: &str = "
+    SELECT COUNT(n.remote_id), COUNT(p.remote_id),
+           COUNT(*) FILTER (WHERE p.remote_id IS NOT NULL AND n.remote_id IS NULL)
+    FROM (
+        SELECT remote_id FROM books WHERE source = $1 AND NOT is_deleted
+    ) p
+    FULL JOIN (
+        SELECT remote_id FROM (
+            SELECT DISTINCT ON (remote_id) remote_id, lang, is_deleted
+            FROM staging_books WHERE remote_id IS NOT NULL
+            ORDER BY remote_id, ctid DESC
+        ) latest WHERE NOT is_deleted AND lang = ANY($2::text[])
+    ) n USING (remote_id)
+";
+
+pub fn link_retention_sql(table: &str, relation: &str) -> String {
+    assert!(matches!(
+        (table, relation),
+        ("book_authors", "author")
+            | ("book_genres", "genre")
+            | ("translations", "author")
+            | ("book_sequences", "sequence")
+    ));
+    // Each d_* table has one row per resolved pair. Count the staged set once
+    // (including new pairs) and use a join to identify old pairs to delete.
+    format!(
+        "SELECT (SELECT COUNT(*) FROM pg_temp.d_{table}), COUNT(*),
+                COUNT(*) FILTER (WHERE d.book IS NULL)
+         FROM {table} t JOIN books b ON b.id = t.book
+         LEFT JOIN pg_temp.d_{table} d ON d.book = t.book AND d.{relation} = t.{relation}
+         WHERE b.source = $1"
+    )
+}
+
 pub static MERGE_PLAN: &[MergeStep] = &[
     // -- 1. simple entity upserts -------------------------------------------------
     MergeStep {
