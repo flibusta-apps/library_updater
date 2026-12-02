@@ -43,6 +43,7 @@ sentry-tracing = "0.49.5"
 
 tower-http = { version = "0.7.0", features = ["trace"] }
 dotenvy = "0.15.0"
+tempfile = "3"
 
 [dev-dependencies]
 sentry = { version = "0.49.5", features = ["test"] }

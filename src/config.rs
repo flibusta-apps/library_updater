@@ -32,23 +32,12 @@ fn build_webhook(raw: RawWebhook) -> Webhook {
         .map(|(key, val)| {
             let value_str = match val {
                 serde_json::Value::String(s) => s,
-                other => panic!(
-                    "WEBHOOKS: header '{key}' for url '{}' must be a string, got {other:?}",
-                    raw.url
-                ),
+                _ => panic!("WEBHOOKS: header '{key}' must be a string"),
             };
-            let name = HeaderName::from_str(&key).unwrap_or_else(|e| {
-                panic!(
-                    "WEBHOOKS: invalid header name '{key}' for url '{}': {e}",
-                    raw.url
-                )
-            });
-            let value = HeaderValue::from_str(&value_str).unwrap_or_else(|e| {
-                panic!(
-                    "WEBHOOKS: invalid header value for '{key}' on url '{}': {e}",
-                    raw.url
-                )
-            });
+            let name = HeaderName::from_str(&key)
+                .unwrap_or_else(|e| panic!("WEBHOOKS: invalid header name '{key}': {e}"));
+            let value = HeaderValue::from_str(&value_str)
+                .unwrap_or_else(|e| panic!("WEBHOOKS: invalid header value for '{key}': {e}"));
             (name, value)
         })
         .collect();
@@ -83,25 +72,21 @@ pub struct Config {
     /// single dump file, so a server that never answers can't hang a run
     /// (and the locks it holds) forever.
     pub download_total_timeout_secs: u64,
+    pub max_decompressed_file_bytes: u64,
+    pub max_decompressed_run_bytes: u64,
+    pub max_dump_line_bytes: usize,
 
     /// Languages considered "kept" (non-deleted) for books; anything else is
     /// soft-deleted at merge time. Comma-separated, lowercased, trimmed.
     /// Deliberately panics if the resulting list is empty: an empty list
     /// would flip `is_deleted = true` for the entire catalog.
     pub allowed_langs: Vec<String>,
-    /// Max size of the deadpool-postgres connection pool. deadpool's default
-    /// (`cpu_count * 4`) can silently serialize the 12 concurrent
-    /// `stage_file` tasks (each holding a connection for the whole file)
-    /// onto far fewer real connections than intended.
+    pub allow_mass_delete: bool,
+    /// Maximum size of the deadpool-postgres connection pool.
     pub postgres_max_pool_size: usize,
     /// How long (seconds) a pool checkout will wait for a free connection
     /// before giving up, set explicitly on the deadpool-postgres pool
     /// config rather than relying on deadpool's default (unbounded) wait.
-    /// After Spec 14.1's one-pooled-client-per-`stage_file`-task model, a
-    /// saturated pool (e.g. `postgres_max_pool_size` too small for the
-    /// concurrent Phase A file tasks) should fail loudly and quickly rather
-    /// than queue checkouts silently, which would otherwise look like a
-    /// stall rather than a config problem.
     pub postgres_pool_wait_timeout_secs: u64,
     /// Session defaults for all updater connections (including Phase A/DDL).
     /// Phase B uses its own transaction-local limits.
@@ -127,16 +112,16 @@ pub struct Config {
 fn parse_allowed_langs(raw: &str) -> Vec<String> {
     let langs: Vec<String> = raw
         .split(',')
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let lang = s.trim();
+            // Dumps normalize to the primary subtag; books.lang is varchar(3).
+            assert!(
+                (2..=3).contains(&lang.len()) && lang.bytes().all(|b| b.is_ascii_alphabetic()),
+                "ALLOWED_LANGS expects comma-separated 2–3 letter ASCII language codes (got {lang:?})"
+            );
+            lang.to_ascii_lowercase()
+        })
         .collect();
-
-    if langs.is_empty() {
-        panic!(
-            "ALLOWED_LANGS resolved to an empty list ({:?}); an empty allow-list would soft-delete the entire catalog",
-            raw
-        );
-    }
 
     langs
 }
@@ -232,11 +217,25 @@ impl Config {
                 "DOWNLOAD_TOTAL_TIMEOUT_SECS",
                 get_env_or("DOWNLOAD_TOTAL_TIMEOUT_SECS", 1800),
             ),
+            max_decompressed_file_bytes: require_positive(
+                "MAX_DECOMPRESSED_FILE_BYTES",
+                get_env_or("MAX_DECOMPRESSED_FILE_BYTES", 8 * 1024 * 1024 * 1024),
+            ),
+            max_decompressed_run_bytes: require_positive(
+                "MAX_DECOMPRESSED_RUN_BYTES",
+                get_env_or("MAX_DECOMPRESSED_RUN_BYTES", 32 * 1024 * 1024 * 1024),
+            ),
+            max_dump_line_bytes: {
+                let limit = get_env_or("MAX_DUMP_LINE_BYTES", 16 * 1024 * 1024usize);
+                assert!(limit > 0, "MAX_DUMP_LINE_BYTES must be greater than 0");
+                limit
+            },
 
             allowed_langs: parse_allowed_langs(&get_env_or(
                 "ALLOWED_LANGS",
                 "ru,be,uk".to_string(),
             )),
+            allow_mass_delete: get_env_or("ALLOW_MASS_DELETE", false),
             postgres_max_pool_size: require_positive(
                 "POSTGRES_MAX_POOL_SIZE",
                 get_env_or("POSTGRES_MAX_POOL_SIZE", 16u64),
@@ -263,6 +262,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allowed_langs_require_primary_language_codes() {
+        assert_eq!(parse_allowed_langs(" RU, eng "), ["ru", "eng"]);
+        for invalid in ["", "ru,", "r", "ru-RU", "r2", "рус"] {
+            assert!(std::panic::catch_unwind(|| parse_allowed_langs(invalid)).is_err());
+        }
+    }
 
     #[test]
     #[should_panic(expected = "API_KEY")]

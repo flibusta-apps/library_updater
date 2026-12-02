@@ -1,12 +1,12 @@
 use std::fmt::Debug;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::{self, Webhook};
 use deadpool_postgres::{Config, CreatePoolError, ManagerConfig, Pool, RecyclingMethod, Runtime};
-use futures::{io::copy, Stream, StreamExt, TryStreamExt};
+use futures::{AsyncReadExt, AsyncWriteExt, Stream, StreamExt, TryStreamExt};
 use reqwest::header::HeaderMap;
 use tokio::fs::File;
 use tokio_cron_scheduler::{Job, JobScheduler};
@@ -78,6 +78,7 @@ async fn download_attempt(
     url: &str,
     part_path: &Path,
     idle: Duration,
+    budget: &DownloadBudget,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let response = match client.get(url).send().await {
         Ok(v) => v,
@@ -112,13 +113,27 @@ async fn download_attempt(
     let data = counted_stream.into_async_read();
     let mut decoder = GzipDecoder::new(data);
     decoder.multiple_members(true);
+    futures::pin_mut!(decoder);
 
-    match copy(decoder, &mut file).await {
-        Ok(_) => (),
-        Err(err) => {
-            return Err(Box::new(err));
+    let mut remaining = budget.file_limit;
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        // Read at most one byte beyond the file limit to distinguish exact EOF.
+        let read_len = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let read = decoder.as_mut().read(&mut buffer[..read_len]).await?;
+        if read == 0 {
+            break;
         }
-    };
+        budget.consume(read as u64)?;
+        remaining = remaining.checked_sub(read as u64).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed file size limit exceeded",
+            )
+        })?;
+        file.write_all(&buffer[..read]).await?;
+    }
+    file.flush().await?;
 
     if let Some(expected) = expected_len {
         let actual = byte_count.load(Ordering::Relaxed);
@@ -132,6 +147,49 @@ async fn download_attempt(
     Ok(())
 }
 
+struct DownloadBudget {
+    file_limit: u64,
+    run_remaining: AtomicU64,
+}
+
+impl DownloadBudget {
+    fn new(file_limit: u64, run_limit: u64) -> Self {
+        Self {
+            file_limit,
+            run_remaining: AtomicU64::new(run_limit),
+        }
+    }
+
+    // Count decompressed bytes from all files and attempts, even failed ones.
+    fn consume(&self, bytes: u64) -> std::io::Result<()> {
+        let mut remaining = self.run_remaining.load(Ordering::Relaxed);
+        loop {
+            let next = remaining.checked_sub(bytes).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed run size limit exceeded",
+                )
+            })?;
+            match self.run_remaining.compare_exchange_weak(
+                remaining,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => remaining = actual,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DownloadOptions {
+    idle: Duration,
+    max_attempts: u32,
+    total: Duration,
+}
+
 /// Downloads `url` like [`download_file_with_client_inner`], but under a hard
 /// overall `total` deadline covering all attempts and backoff sleeps. On
 /// timeout the `.part` file is removed.
@@ -140,13 +198,13 @@ async fn download_file_with_client(
     url: &str,
     dest_dir: &Path,
     file_name: &str,
-    idle: Duration,
-    max_attempts: u32,
-    total: Duration,
+    options: DownloadOptions,
+    budget: &DownloadBudget,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let total = options.total;
     match tokio::time::timeout(
         total,
-        download_file_with_client_inner(client, url, dest_dir, file_name, idle, max_attempts),
+        download_file_with_client_inner(client, url, dest_dir, file_name, options, budget),
     )
     .await
     {
@@ -173,8 +231,8 @@ async fn download_file_with_client_inner(
     url: &str,
     dest_dir: &Path,
     file_name: &str,
-    idle: Duration,
-    max_attempts: u32,
+    options: DownloadOptions,
+    budget: &DownloadBudget,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     log::info!("Download {file_name}...");
 
@@ -183,8 +241,9 @@ async fn download_file_with_client_inner(
 
     let mut last_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
 
+    let max_attempts = options.max_attempts;
     for attempt in 0..max_attempts {
-        let attempt_result = download_attempt(client, url, &part_path, idle).await;
+        let attempt_result = download_attempt(client, url, &part_path, options.idle, budget).await;
 
         match attempt_result {
             Ok(()) => match tokio::fs::rename(&part_path, &final_path).await {
@@ -213,12 +272,18 @@ async fn download_file_with_client_inner(
                     Ok(_) => (),
                     Err(rm_err) => log::debug!("Can't remove part file: {:?}", rm_err),
                 };
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == std::io::ErrorKind::InvalidData)
+                {
+                    return Err(err);
+                }
                 last_err = Some(err);
             }
         }
 
         if attempt + 1 < max_attempts {
-            let backoff_ms = 500u64 * 2u64.pow(attempt);
+            let backoff_ms = 500u64 * 2u64.pow(attempt.min(6));
             tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
         }
     }
@@ -233,6 +298,7 @@ async fn download_file_with_client_inner(
 async fn download_file(
     dest_dir: &Path,
     file_name: &str,
+    budget: &DownloadBudget,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let link = format!("{}/sql/{file_name}.gz", config::CONFIG.fl_base_url);
 
@@ -241,9 +307,12 @@ async fn download_file(
         &link,
         dest_dir,
         file_name,
-        Duration::from_secs(config::CONFIG.download_idle_timeout_secs),
-        config::CONFIG.download_max_attempts,
-        Duration::from_secs(config::CONFIG.download_total_timeout_secs),
+        DownloadOptions {
+            idle: Duration::from_secs(config::CONFIG.download_idle_timeout_secs),
+            max_attempts: config::CONFIG.download_max_attempts,
+            total: Duration::from_secs(config::CONFIG.download_total_timeout_secs),
+        },
+        budget,
     )
     .await
 }
@@ -271,16 +340,26 @@ type StageOutcome = (
 /// remote ids to local ids now happens JOIN-side in the Phase B merge
 /// transaction rather than by choreographed ordering here.
 async fn stage_file<T>(
-    pool: Pool,
+    pool: &Pool,
+    data_dir: &Path,
+    staging_schema: &str,
     file_name: &'static str,
+    budget: &DownloadBudget,
 ) -> Result<StageStats, Box<dyn std::error::Error + Send + Sync>>
 where
     T: Debug + FromVecExpression<T> + Staged,
 {
-    let data_dir = PathBuf::from(&config::CONFIG.data_dir);
     let final_path = data_dir.join(file_name);
 
-    let result = stage_file_inner::<T>(pool, file_name, &data_dir, &final_path).await;
+    let result = stage_file_inner::<T>(
+        pool,
+        staging_schema,
+        file_name,
+        data_dir,
+        &final_path,
+        budget,
+    )
+    .await;
 
     // Always clean up the decompressed dump after processing, regardless of
     // whether processing succeeded or failed.
@@ -514,24 +593,26 @@ const PARSE_CHANNEL_CAPACITY: usize = 1024;
 const MAX_LOGGED_SKIPS_PER_FILE: u64 = 20;
 
 async fn stage_file_inner<T>(
-    pool: Pool,
+    pool: &Pool,
+    staging_schema: &str,
     file_name: &str,
     data_dir: &Path,
     final_path: &Path,
+    budget: &DownloadBudget,
 ) -> Result<StageStats, Box<dyn std::error::Error + Send + Sync>>
 where
     T: Debug + FromVecExpression<T> + Staged,
 {
     let start_time = std::time::Instant::now();
 
-    download_file(data_dir, file_name).await?;
+    download_file(data_dir, file_name, budget).await?;
 
-    let lines = read_lines(final_path)?;
+    let lines = read_lines(final_path.to_path_buf(), config::CONFIG.max_dump_line_bytes)?;
 
     let client = pool.get().await?;
 
     let copy_sql = format!(
-        "COPY {} ({}) FROM STDIN BINARY",
+        "COPY \"{staging_schema}\".{} ({}) FROM STDIN BINARY",
         T::STAGING_TABLE,
         T::COLUMNS.join(", ")
     );
@@ -669,11 +750,14 @@ where
     Ok(StageStats { staged, skipped })
 }
 
-/// Wraps `stage_file` so the spawned task's result carries the file name for
+/// Wraps `stage_file` so its result carries the file name for
 /// error reporting/logging.
 async fn stage_task<T>(
-    pool: Pool,
+    pool: &Pool,
+    data_dir: &Path,
+    staging_schema: &str,
     file_name: &'static str,
+    budget: &DownloadBudget,
 ) -> (
     &'static str,
     Result<StageStats, Box<dyn std::error::Error + Send + Sync>>,
@@ -681,7 +765,10 @@ async fn stage_task<T>(
 where
     T: Debug + FromVecExpression<T> + Staged,
 {
-    (file_name, stage_file::<T>(pool, file_name).await)
+    (
+        file_name,
+        stage_file::<T>(pool, data_dir, staging_schema, file_name, budget).await,
+    )
 }
 
 /// Builds the deadpool-postgres pool used for all catalog-update DB access.
@@ -692,11 +779,8 @@ where
 /// network, or Unix socket) that an external attacker cannot reach or
 /// intercept traffic on - if that assumption doesn't hold for a given
 /// deployment, TLS must be enabled here instead. Separately, the Postgres
-/// role configured via `POSTGRES_USER`/`POSTGRES_PASSWORD` should be granted
-/// DML privileges only (`SELECT`/`INSERT`/`UPDATE`/`DELETE`/`COPY` on the
-/// catalog tables) and *not* `CREATE`/DDL rights: `crate::schema::ensure()`
-/// runs bootstrap DDL (table/function creation) and should be executed
-/// separately, as a migration step, using a distinct, more-privileged role.
+/// updater role needs DML on production tables and the ability to create
+/// its own run-specific schemas and tables. Use a separate role from readers.
 async fn get_postgres_pool() -> Result<Pool, CreatePoolError> {
     let mut config = Config::new();
 
@@ -707,7 +791,7 @@ async fn get_postgres_pool() -> Result<Pool, CreatePoolError> {
     config.password = Some(config::CONFIG.postgres_password.clone());
     config.connect_timeout = Some(std::time::Duration::from_secs(5));
     // Startup options apply to every connection, including bootstrap DDL,
-    // TRUNCATE, COPY and sanity checks. Phase B overrides them transactionally.
+    // COPY and sanity checks. Phase B overrides them transactionally.
     config.options = Some(format!(
         "-c statement_timeout={}s -c lock_timeout={}s",
         config::CONFIG.postgres_statement_timeout_secs,
@@ -805,65 +889,89 @@ pub async fn check_staging_ratio_sql(
     Ok(())
 }
 
-pub async fn sanity_check(
-    pool: &Pool,
+pub async fn check_live_books(
+    tx: &impl tokio_postgres::GenericClient,
     source_id: i16,
+    allowed_langs: &[String],
+    min_ratio: f64,
+    allow_mass_delete: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let client = pool.get().await?;
-    let min_ratio = config::CONFIG.min_staging_ratio;
-
-    // Books: the target side counts non-deleted books in the configured
-    // languages (the books the merge keeps live), so count the staged side
-    // with the same filter, deduplicated by key (the merge upserts one row
-    // per remote_id).
-    check_staging_ratio_sql(
-        &client,
-        "SELECT COUNT(DISTINCT remote_id) FROM staging_books \
-         WHERE NOT is_deleted AND lang = ANY($1::text[])",
-        &[&config::CONFIG.allowed_langs],
-        "SELECT COUNT(*) FROM books WHERE source = $1 AND NOT is_deleted AND lang = ANY($2::text[])",
-        &[&source_id, &config::CONFIG.allowed_langs],
+    // Latest staged row wins, exactly as in the books upsert. Do not filter
+    // the live denominator with the *new* language list.
+    let counts = tx.query_one(
+        "WITH latest AS (
+            SELECT DISTINCT ON (remote_id) remote_id, lang, is_deleted FROM staging_books
+            WHERE remote_id IS NOT NULL ORDER BY remote_id, ctid DESC
+         ), next_live AS (SELECT remote_id FROM latest WHERE NOT is_deleted AND lang = ANY($2::text[])),
+         live AS (SELECT remote_id FROM books WHERE source = $1 AND NOT is_deleted)
+         SELECT (SELECT COUNT(*) FROM next_live), COUNT(*),
+                COUNT(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM next_live n WHERE n.remote_id = live.remote_id))
+         FROM live",
+        &[&source_id, &allowed_langs],
+    ).await?;
+    if let Err(err) = check_retention(
         "books",
+        counts.get(0),
+        counts.get(1),
+        counts.get(2),
+        min_ratio,
+    ) {
+        if !allow_mass_delete {
+            return Err(format!(
+                "{err}; set ALLOW_MASS_DELETE=true only for an intentional reduction"
+            )
+            .into());
+        }
+        log::warn!("ALLOW_MASS_DELETE overrides book reduction guard: {err}");
+    }
+    Ok(())
+}
+
+pub async fn check_resolved_links(
+    tx: &impl tokio_postgres::GenericClient,
+    source_id: i16,
+    table: &str,
+    relation: &str,
+    min_ratio: f64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    assert!(matches!(
+        (table, relation),
+        ("book_authors", "author")
+            | ("book_genres", "genre")
+            | ("translations", "author")
+            | ("book_sequences", "sequence")
+    ));
+    // Executed before each link upsert, so newly added links cannot inflate
+    // the old count and mask deletion of the pre-existing links.
+    let counts = tx.query_one(&format!(
+        "SELECT (SELECT COUNT(*) FROM pg_temp.d_{table}), COUNT(*),
+                COUNT(*) FILTER (WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_temp.d_{table} d WHERE d.book = t.book AND d.{relation} = t.{relation}
+                ))
+         FROM {table} t JOIN books b ON b.id = t.book WHERE b.source = $1"
+    ), &[&source_id]).await?;
+    check_retention(
+        table,
+        counts.get(0),
+        counts.get(1),
+        counts.get(2),
         min_ratio,
     )
-    .await?;
+}
 
-    let link_checks: [(&str, &str, &str); 4] = [
-        (
-            "book_authors",
-            "SELECT COUNT(*) FROM (SELECT DISTINCT book_remote_id, author_remote_id FROM staging_book_authors) d",
-            "SELECT COUNT(*) FROM book_authors ba JOIN books b ON b.id = ba.book WHERE b.source = $1",
-        ),
-        (
-            "book_genres",
-            "SELECT COUNT(*) FROM (SELECT DISTINCT book_remote_id, genre_remote_id FROM staging_book_genres) d",
-            "SELECT COUNT(*) FROM book_genres bg JOIN books b ON b.id = bg.book WHERE b.source = $1",
-        ),
-        (
-            "translations",
-            "SELECT COUNT(*) FROM (SELECT DISTINCT book_remote_id, author_remote_id FROM staging_translations) d",
-            "SELECT COUNT(*) FROM translations t JOIN books b ON b.id = t.book WHERE b.source = $1",
-        ),
-        (
-            "book_sequences",
-            "SELECT COUNT(*) FROM (SELECT DISTINCT book_remote_id, sequence_remote_id FROM staging_book_sequences) d",
-            "SELECT COUNT(*) FROM book_sequences bs JOIN books b ON b.id = bs.book WHERE b.source = $1",
-        ),
-    ];
-
-    for (label, staged_sql, target_sql) in link_checks {
-        check_staging_ratio_sql(
-            &client,
-            staged_sql,
-            &[],
-            target_sql,
-            &[&source_id],
-            label,
-            min_ratio,
+fn check_retention(
+    label: &str,
+    staged: i64,
+    old: i64,
+    to_delete: i64,
+    min_ratio: f64,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    if old > 0 && ((staged.min(old - to_delete) as f64 / old as f64) < min_ratio) {
+        return Err(format!(
+            "merge safety check failed for {label}: staged={staged}, previous={old}, to_delete={to_delete}, min_staging_ratio={min_ratio}"
         )
-        .await?;
+        .into());
     }
-
     Ok(())
 }
 
@@ -906,8 +1014,7 @@ fn check_merge_completeness(outcomes: &[StageOutcome]) -> Vec<String> {
         .collect()
 }
 
-/// Aggregates the per-file Phase A outcomes (after `JoinHandle`s have
-/// already been awaited) into total `StageStats` and a list of failure
+/// Aggregates the per-file Phase A outcomes into total `StageStats` and a list of failure
 /// messages, one per failed file. Pure and I/O-free, so the orchestration
 /// invariant it encodes - **any single failed `stage_file` task fails the
 /// whole batch** (the caller only proceeds to `load_and_merge_transaction`,
@@ -943,8 +1050,8 @@ fn aggregate_stage_outcomes(outcomes: Vec<StageOutcome>) -> (StageStats, Vec<Str
     )
 }
 
-/// Phase A + Phase B: truncate staging tables, load all 12 dump files into
-/// them concurrently (Phase A, no inter-task dependencies), sanity-check the
+/// Phase A + Phase B: stage all 12 dump files concurrently in isolated tables,
+/// sanity-check the
 /// staged row counts, then run the whole `crate::merge::MERGE_PLAN` inside
 /// one transaction (Phase B) so readers only ever see the previous complete
 /// catalog or the new complete catalog for each entity - never a mix.
@@ -955,64 +1062,41 @@ fn aggregate_stage_outcomes(outcomes: Vec<StageOutcome>) -> (StageStats, Vec<Str
 /// even when the run fails partway through.
 async fn load_and_merge(
     pool: &Pool,
+    lock_client: &mut deadpool_postgres::ClientWrapper,
     source_id: i16,
+    run_id: i64,
+    staging_schema: &str,
+    data_dir: &Path,
 ) -> (
     StageStats,
     Result<(), Box<dyn std::error::Error + Send + Sync>>,
 ) {
-    let truncate_client = match pool.get().await {
-        Ok(v) => v,
-        Err(err) => return (StageStats::default(), Err(Box::new(err))),
-    };
-    if let Err(err) = truncate_client
-        .batch_execute(crate::schema::TRUNCATE_ALL_STAGING_SQL)
-        .await
-    {
-        return (StageStats::default(), Err(Box::new(err)));
+    let budget = DownloadBudget::new(
+        config::CONFIG.max_decompressed_file_bytes,
+        config::CONFIG.max_decompressed_run_bytes,
+    );
+    macro_rules! stage {
+        ($ty:ty, $file:literal) => {
+            stage_task::<$ty>(pool, data_dir, staging_schema, $file, &budget)
+        };
     }
-    drop(truncate_client);
-
-    let handles = vec![
-        tokio::spawn(stage_task::<Author>(pool.clone(), "lib.libavtorname.sql")),
-        tokio::spawn(stage_task::<Book>(pool.clone(), "lib.libbook.sql")),
-        tokio::spawn(stage_task::<BookAuthor>(pool.clone(), "lib.libavtor.sql")),
-        tokio::spawn(stage_task::<Translator>(
-            pool.clone(),
-            "lib.libtranslator.sql",
-        )),
-        tokio::spawn(stage_task::<Sequence>(pool.clone(), "lib.libseqname.sql")),
-        tokio::spawn(stage_task::<SequenceInfo>(pool.clone(), "lib.libseq.sql")),
-        tokio::spawn(stage_task::<BookAnnotation>(
-            pool.clone(),
-            "lib.b.annotations.sql",
-        )),
-        tokio::spawn(stage_task::<BookAnnotationPic>(
-            pool.clone(),
-            "lib.b.annotations_pics.sql",
-        )),
-        tokio::spawn(stage_task::<AuthorAnnotation>(
-            pool.clone(),
-            "lib.a.annotations.sql",
-        )),
-        tokio::spawn(stage_task::<AuthorAnnotationPic>(
-            pool.clone(),
-            "lib.a.annotations_pics.sql",
-        )),
-        tokio::spawn(stage_task::<Genre>(pool.clone(), "lib.libgenrelist.sql")),
-        tokio::spawn(stage_task::<BookGenre>(pool.clone(), "lib.libgenre.sql")),
-    ];
-
-    let mut outcomes: Vec<StageOutcome> = Vec::with_capacity(handles.len());
-
-    for handle in handles {
-        match handle.await {
-            Ok((file_name, result)) => outcomes.push((file_name, result)),
-            Err(join_err) => outcomes.push((
-                "<task join error>",
-                Err(Box::new(std::io::Error::other(join_err.to_string()))),
-            )),
-        }
-    }
+    // Do not detach async staging tasks: cancellation drops COPY futures
+    // rather than letting them outlive the run's lock and temp directory.
+    let (a, b, c, d, e, f, g, h, i, j, k, l) = tokio::join!(
+        stage!(Author, "lib.libavtorname.sql"),
+        stage!(Book, "lib.libbook.sql"),
+        stage!(BookAuthor, "lib.libavtor.sql"),
+        stage!(Translator, "lib.libtranslator.sql"),
+        stage!(Sequence, "lib.libseqname.sql"),
+        stage!(SequenceInfo, "lib.libseq.sql"),
+        stage!(BookAnnotation, "lib.b.annotations.sql"),
+        stage!(BookAnnotationPic, "lib.b.annotations_pics.sql"),
+        stage!(AuthorAnnotation, "lib.a.annotations.sql"),
+        stage!(AuthorAnnotationPic, "lib.a.annotations_pics.sql"),
+        stage!(Genre, "lib.libgenrelist.sql"),
+        stage!(BookGenre, "lib.libgenre.sql"),
+    );
+    let outcomes = vec![a, b, c, d, e, f, g, h, i, j, k, l];
 
     for (_, result) in &outcomes {
         match result {
@@ -1052,7 +1136,7 @@ async fn load_and_merge(
         return (stats, Err(failures.join("; ").into()));
     }
 
-    match load_and_merge_transaction(pool, source_id).await {
+    match load_and_merge_transaction(lock_client, source_id, run_id, staging_schema, stats).await {
         Ok(()) => (stats, Ok(())),
         Err(err) => {
             RUN_STATE.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -1064,22 +1148,38 @@ async fn load_and_merge(
 /// Phase B proper: sanity-check the staged row counts, then run the whole
 /// `crate::merge::MERGE_PLAN` inside one transaction.
 async fn load_and_merge_transaction(
-    pool: &Pool,
+    lock_client: &mut deadpool_postgres::ClientWrapper,
     source_id: i16,
+    run_id: i64,
+    staging_schema: &str,
+    stats: StageStats,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    sanity_check(pool, source_id).await?;
-
-    let mut client = pool.get().await?;
-    let tx = client.transaction().await?;
-
-    tx.batch_execute(&format!(
-        "SET LOCAL statement_timeout = '30min'; SET LOCAL lock_timeout = '30s'; SET LOCAL work_mem = '{}'; SET LOCAL max_parallel_workers_per_gather = 0;",
-        config::CONFIG.merge_work_mem
-    ))
+    // This is the same non-reconnecting session that acquired the advisory
+    // lock. If it dies, the old run cannot begin or commit a merge.
+    let tx = lock_client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .start()
+        .await?;
+    crate::schema::use_run_staging(&tx, staging_schema).await?;
+    tx.batch_execute("SET LOCAL statement_timeout = '30min'; SET LOCAL lock_timeout = '30s'; SET LOCAL max_parallel_workers_per_gather = 0;").await?;
+    tx.execute(
+        "SELECT set_config('work_mem', $1, true)",
+        &[&config::CONFIG.merge_work_mem],
+    )
     .await?;
 
     tx.batch_execute(crate::schema::ANALYZE_ALL_STAGING_SQL)
         .await?;
+
+    check_live_books(
+        &*tx,
+        source_id,
+        &config::CONFIG.allowed_langs,
+        config::CONFIG.min_staging_ratio,
+        config::CONFIG.allow_mass_delete,
+    )
+    .await?;
 
     for step in crate::merge::MERGE_PLAN {
         log::info!("merge step: {}", step.name);
@@ -1094,9 +1194,27 @@ async fn load_and_merge_transaction(
                 tx.execute(step.sql, &[&source_id, &config::CONFIG.allowed_langs])
                     .await?;
             }
+            crate::merge::Params::GuardedLinks { table, relation } => {
+                check_resolved_links(
+                    &*tx,
+                    source_id,
+                    table,
+                    relation,
+                    config::CONFIG.min_staging_ratio,
+                )
+                .await?;
+                tx.batch_execute(step.sql).await?;
+            }
         }
     }
 
+    let published = tx.execute(
+        "UPDATE catalog_updates SET status = 'success', finished_at = clock_timestamp(), rows_staged = $2, rows_skipped = $3 WHERE id = $1 AND status = 'running'",
+        &[&run_id, &(stats.staged as i64), &(stats.skipped as i64)],
+    ).await?;
+    if published != 1 {
+        return Err(format!("could not publish catalog generation {run_id}").into());
+    }
     tx.commit().await?;
 
     Ok(())
@@ -1120,7 +1238,7 @@ async fn send_webhooks() -> Result<(), String> {
 
     let mut failures: Vec<String> = Vec::new();
 
-    for webhook in config::CONFIG.webhooks.iter() {
+    for (index, webhook) in config::CONFIG.webhooks.iter().enumerate() {
         let Webhook {
             method,
             url,
@@ -1153,7 +1271,15 @@ async fn send_webhooks() -> Result<(), String> {
                         Err((format!("HTTP status {status}"), retryable))
                     }
                 }
-                Err(err) => Err((err.without_url().to_string(), true)),
+                Err(err) => Err((
+                    if err.is_timeout() {
+                        "request timed out"
+                    } else {
+                        "request failed"
+                    }
+                    .into(),
+                    true,
+                )),
             };
 
             match attempt_result {
@@ -1175,7 +1301,7 @@ async fn send_webhooks() -> Result<(), String> {
         }
 
         if let Some(err) = last_error {
-            let msg = format!("webhook {url} failed: {err}");
+            let msg = format!("webhook #{} failed: {err}", index + 1);
             log::error!("{msg}");
             failures.push(msg);
         }
@@ -1367,20 +1493,9 @@ async fn run_update_inner() -> Result<(), Box<dyn std::error::Error + Send + Syn
         Err(err) => return Err(Box::new(err)),
     };
 
-    let client = pool.get().await?;
-    crate::schema::ensure(&client).await?;
-
-    // Postgres-level advisory lock, in addition to the process-local
-    // `UPDATE_LOCK` mutex: the mutex only prevents two update runs within
-    // the *same* process from overlapping, but this service can run as
-    // multiple replicas / get restarted mid-run, and all instances share
-    // the same mutable staging tables (a TRUNCATE from one racing a COPY
-    // from another would corrupt an in-flight load). Held on a dedicated
-    // connection for the whole run and explicitly released before that
-    // connection goes back to the pool, since deadpool reuses sessions and
-    // an un-released advisory lock would otherwise "leak" onto whichever
-    // future pool user happens to be handed this same backend.
-    let lock_client = pool.get().await?;
+    // Detach the lock owner so it cannot be recycled (including on early
+    // errors or cancellation). Phase B runs on that exact session.
+    let mut lock_client = deadpool_postgres::Object::take(pool.get().await?);
     let locked: bool = lock_client
         .query_one(
             "SELECT pg_try_advisory_lock(hashtext($1))",
@@ -1396,29 +1511,16 @@ async fn run_update_inner() -> Result<(), Box<dyn std::error::Error + Send + Syn
         .into());
     }
 
-    let source_id = get_source(&client).await?;
-
-    let result = run_update_body(&pool, &client, source_id).await;
-
-    if let Err(unlock_err) = lock_client
-        .execute(
-            "SELECT pg_advisory_unlock(hashtext($1))",
-            &[&ADVISORY_LOCK_SQL_KEY],
-        )
-        .await
-    {
-        log::error!("failed to release Postgres advisory lock: {unlock_err}");
-    }
-    drop(lock_client);
-
-    result
+    crate::schema::ensure(&lock_client).await?;
+    let source_id = get_source(&lock_client).await?;
+    run_update_body(&pool, &mut lock_client, source_id).await
 }
 
 /// The actual update body, run while holding both the process-local
 /// `UPDATE_LOCK` and the Postgres advisory lock acquired by the caller.
 async fn run_update_body(
     pool: &Pool,
-    client: &Client,
+    lock_client: &mut deadpool_postgres::ClientWrapper,
     source_id: i16,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Repair bookkeeping left behind by a killed/crashed previous process:
@@ -1428,14 +1530,17 @@ async fn run_update_body(
     // just taking a while - the Postgres advisory lock above is what
     // actually prevents concurrent runs; this is only cleanup for rows
     // orphaned by a hard process kill.
-    client
+    lock_client
         .execute(
             "UPDATE catalog_updates SET status = 'failed', finished_at = now(), error = 'abandoned (process restart)' WHERE status = 'running' AND started_at < now() - interval '1 day'",
             &[],
         )
         .await?;
 
-    let run_id: i64 = client
+    let data_dir = tempfile::Builder::new()
+        .prefix("library-staging-")
+        .tempdir_in(&config::CONFIG.data_dir)?;
+    let run_id: i64 = lock_client
         .query_one(
             "INSERT INTO catalog_updates (source, status) VALUES ($1, 'running') RETURNING id",
             &[&source_id],
@@ -1443,44 +1548,49 @@ async fn run_update_body(
         .await?
         .get(0);
 
-    let (stats, result) = load_and_merge(pool, source_id).await;
-
-    let (status, err_message): (&str, Option<String>) = match &result {
-        Ok(_) => ("success", None),
-        Err(e) => ("failed", Some(e.to_string())),
+    let (stats, result) = match crate::schema::create_run_staging(lock_client, run_id).await {
+        Ok(staging_schema) => {
+            let result = load_and_merge(
+                pool,
+                lock_client,
+                source_id,
+                run_id,
+                &staging_schema,
+                data_dir.path(),
+            )
+            .await;
+            // Use a pool connection for cleanup even if the old lock owner
+            // died. Only this run's schema is touched.
+            let cleanup = async {
+                let client = pool.get().await?;
+                crate::schema::drop_run_staging(&client, &staging_schema).await?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            }
+            .await;
+            if let Err(err) = cleanup {
+                log::error!("failed to remove staging schema {staging_schema}: {err}");
+            }
+            result
+        }
+        Err(err) => (StageStats::default(), Err(err.into())),
     };
 
-    let staged_i64 = stats.staged as i64;
-    let skipped_i64 = stats.skipped as i64;
-
-    // The bookkeeping UPDATE below is best-effort: if it fails, we still
-    // want to propagate `result` (the real, typed error whose source chain
-    // is what `sentry::capture_error` in main.rs consumes) rather than
-    // masking it with a bookkeeping failure.
-    match pool.get().await {
-        Ok(bookkeeping_client) => {
-            if let Err(update_err) = bookkeeping_client
+    // Success is already durable. Record failures best-effort and never
+    // overwrite success if the connection died while acknowledging COMMIT.
+    if let Err(err) = &result {
+        let bookkeeping = async {
+            pool.get().await?
                 .execute(
-                    "UPDATE catalog_updates SET status = $2, finished_at = now(), error = $3, rows_staged = $4, rows_skipped = $5 WHERE id = $1",
-                    &[&run_id, &status, &err_message, &staged_i64, &skipped_i64],
-                )
-                .await
-            {
-                log::error!(
-                    "failed to write final catalog_updates bookkeeping for run {run_id}: {update_err}"
-                );
-            }
-        }
-        Err(pool_err) => {
-            log::error!(
-                "failed to get a pool connection for final catalog_updates bookkeeping for run {run_id}: {pool_err}"
-            );
+                    "UPDATE catalog_updates SET status = 'failed', finished_at = now(), error = $2, rows_staged = $3, rows_skipped = $4 WHERE id = $1 AND status = 'running'",
+                    &[&run_id, &err.to_string(), &(stats.staged as i64), &(stats.skipped as i64)],
+                ).await?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        }.await;
+        if let Err(update_err) = bookkeeping {
+            log::error!("failed to record failed generation {run_id}: {update_err}");
         }
     }
 
-    // Propagate the original, typed `result` (not a stringified version)
-    // now that the bookkeeping UPDATE above has run - its own failure was
-    // logged separately above rather than masking this one.
     result?;
 
     match send_webhooks().await {
@@ -1541,6 +1651,7 @@ mod tests {
     use async_compression::futures::bufread::GzipEncoder;
     use axum::{body::Body, http::header, response::Response, routing::get, Router};
     use futures::io::{AsyncReadExt, Cursor};
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::net::TcpListener;
 
@@ -1579,6 +1690,7 @@ mod tests {
             &format!("{base}/dump.gz"),
             &path,
             Duration::from_secs(5),
+            &DownloadBudget::new(1024, 1024),
         )
         .await
         .unwrap();
@@ -1631,9 +1743,12 @@ mod tests {
             &url,
             &dir,
             file_name,
-            Duration::from_secs(5),
-            1,
-            Duration::from_secs(30),
+            DownloadOptions {
+                idle: Duration::from_secs(5),
+                max_attempts: 1,
+                total: Duration::from_secs(30),
+            },
+            &DownloadBudget::new(1024, 1024),
         )
         .await;
 
@@ -1676,9 +1791,12 @@ mod tests {
             &url,
             &dir,
             file_name,
-            idle,
-            1,
-            Duration::from_secs(30),
+            DownloadOptions {
+                idle,
+                max_attempts: 1,
+                total: Duration::from_secs(30),
+            },
+            &DownloadBudget::new(1024, 1024),
         )
         .await;
         let elapsed = start.elapsed();
@@ -1698,6 +1816,56 @@ mod tests {
     }
 
     // --- parse_insert_values ---
+
+    #[test]
+    fn retention_rejects_replacement_that_masks_deletions() {
+        assert!(check_retention("links", 100, 100, 100, 0.5).is_err());
+        assert!(check_retention("links", 49, 100, 50, 0.5).is_err());
+        assert!(check_retention("links", 50, 100, 50, 0.5).is_ok());
+        assert!(check_retention("links", 0, 0, 0, 0.5).is_ok());
+    }
+
+    #[tokio::test]
+    async fn download_enforces_file_and_shared_run_limits() {
+        let compressed = gzip_compress(b"12345678").await;
+        let base = spawn_server(Router::new().route(
+            "/dump.gz",
+            get(move || {
+                let body = compressed.clone();
+                async move { body }
+            }),
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("{base}/dump.gz");
+        let options = DownloadOptions {
+            idle: Duration::from_secs(5),
+            max_attempts: 1,
+            total: Duration::from_secs(10),
+        };
+        let err = download_file_with_client(
+            &client,
+            &url,
+            dir.path(),
+            "oversized",
+            options,
+            &DownloadBudget::new(7, 16),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("file size limit"));
+        assert!(!dir.path().join("oversized.part").exists());
+        let budget = DownloadBudget::new(8, 15);
+        download_file_with_client(&client, &url, dir.path(), "first", options, &budget)
+            .await
+            .unwrap();
+        let err = download_file_with_client(&client, &url, dir.path(), "second", options, &budget)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("run size limit"));
+        assert!(!dir.path().join("second.part").exists());
+    }
 
     #[test]
     fn parse_insert_values_single_row() {

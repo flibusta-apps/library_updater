@@ -29,6 +29,11 @@ pub enum Params {
     Source,
     /// `$1 = source_id`, `$2 = allowed_langs` (text[]).
     SourceLangs,
+    /// Unparameterized link upsert, preceded by a guard on the resolved set.
+    GuardedLinks {
+        table: &'static str,
+        relation: &'static str,
+    },
 }
 
 pub struct MergeStep {
@@ -179,7 +184,7 @@ pub static MERGE_PLAN: &[MergeStep] = &[
                 SELECT 1 FROM book_authors ba WHERE ba.book = d.book AND ba.author = d.author
             );
         ",
-        params: Params::None,
+        params: Params::GuardedLinks { table: "book_authors", relation: "author" },
     },
     MergeStep {
         name: "d_book_genres create",
@@ -209,7 +214,7 @@ pub static MERGE_PLAN: &[MergeStep] = &[
                 SELECT 1 FROM book_genres bg WHERE bg.book = d.book AND bg.genre = d.genre
             );
         ",
-        params: Params::None,
+        params: Params::GuardedLinks { table: "book_genres", relation: "genre" },
     },
     MergeStep {
         name: "d_translations create",
@@ -247,7 +252,7 @@ pub static MERGE_PLAN: &[MergeStep] = &[
             )
             ON CONFLICT (book, author) DO NOTHING;
         ",
-        params: Params::None,
+        params: Params::GuardedLinks { table: "translations", relation: "author" },
     },
     MergeStep {
         name: "d_book_sequences create",
@@ -289,7 +294,7 @@ pub static MERGE_PLAN: &[MergeStep] = &[
             )
             ON CONFLICT (book, sequence) DO NOTHING;
         ",
-        params: Params::None,
+        params: Params::GuardedLinks { table: "book_sequences", relation: "sequence" },
     },
     // -- 3. payload upserts that depend on resolved book/author ids ---------------
     MergeStep {

@@ -1,6 +1,6 @@
 use library_updater::merge::{MergeStep, Params, MERGE_PLAN};
 use library_updater::schema;
-use library_updater::updater::check_staging_ratio;
+use library_updater::updater::{check_live_books, check_resolved_links, check_staging_ratio};
 use testcontainers_modules::postgres;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use testcontainers_modules::testcontainers::{ContainerAsync, ImageExt};
@@ -159,13 +159,60 @@ async fn run_step(
     langs: &[String],
 ) -> Result<(), tokio_postgres::Error> {
     match step.params {
-        Params::None => tx.batch_execute(step.sql).await,
+        Params::None | Params::GuardedLinks { .. } => tx.batch_execute(step.sql).await,
         Params::Source => tx.execute(step.sql, &[&source_id]).await.map(|_| ()),
         Params::SourceLangs => tx
             .execute(step.sql, &[&source_id, &langs])
             .await
             .map(|_| ()),
     }
+}
+
+#[tokio::test]
+async fn changing_language_filter_cannot_hide_previous_live_books() {
+    let (_container, mut client) = setup().await;
+    stage_book(&client, 1, "Russian book", "ru").await;
+    run_merge_plan(&mut client, SOURCE_ID, &allowed_langs())
+        .await
+        .unwrap();
+    let tx = client.transaction().await.unwrap();
+    let new_langs = ["en".to_string()];
+    assert!(check_live_books(&tx, SOURCE_ID, &new_langs, 0.5, false)
+        .await
+        .is_err());
+    assert!(check_live_books(&tx, SOURCE_ID, &new_langs, 0.5, true)
+        .await
+        .is_ok());
+}
+
+#[tokio::test]
+async fn unresolved_links_fail_guard_even_when_raw_pair_count_matches() {
+    let (_container, mut client) = setup().await;
+    stage_book(&client, 1, "Book", "ru").await;
+    stage_author(&client, 1, "John", "Doe").await;
+    stage_book_author(&client, 1, 1).await;
+    let langs = allowed_langs();
+    run_merge_plan(&mut client, SOURCE_ID, &langs)
+        .await
+        .unwrap();
+    client
+        .batch_execute("TRUNCATE staging_book_authors")
+        .await
+        .unwrap();
+    stage_book_author(&client, 1, 999).await;
+    let tx = client.transaction().await.unwrap();
+    let resolve = MERGE_PLAN
+        .iter()
+        .find(|step| step.name == "d_book_authors create")
+        .unwrap();
+    run_step(&tx, resolve, SOURCE_ID, &langs).await.unwrap();
+    assert!(
+        check_resolved_links(&tx, SOURCE_ID, "book_authors", "author", 0.5)
+            .await
+            .is_err()
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(count(&client, "book_authors").await, 1);
 }
 
 async fn count(client: &Client, table: &str) -> i64 {

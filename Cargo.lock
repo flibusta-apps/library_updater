@@ -1908,6 +1908,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sql-parse",
+ "tempfile",
  "testcontainers",
  "testcontainers-modules",
  "tokio",

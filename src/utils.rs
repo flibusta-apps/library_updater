@@ -5,19 +5,79 @@ use std::fs::File;
 use std::io::{self, BufRead};
 use std::path::Path;
 
-/// Reads `filename` line by line, using a 1 MiB read buffer (Flibusta dump
-/// lines can be multi-megabyte `INSERT` statements, so the default 8 KiB
-/// `BufReader` buffer would otherwise cause excessive re-fill syscalls).
-/// Each line is still buffered fully in memory (acceptable for current dump
-/// sizes, but note multi-megabyte lines are held entirely in RAM); invalid
-/// UTF-8 anywhere in the file surfaces as an `io::Error` when the
-/// corresponding item in the returned iterator is read.
-pub fn read_lines<P>(filename: P) -> io::Result<io::Lines<io::BufReader<File>>>
-where
-    P: AsRef<Path>,
-{
-    let file = File::open(filename)?;
-    Ok(io::BufReader::with_capacity(1024 * 1024, file).lines())
+/// Reads UTF-8 lines without buffering more than `max_bytes` of any line
+/// (including its terminator) before rejecting the input.
+pub fn read_lines(
+    filename: impl AsRef<Path>,
+    max_bytes: usize,
+) -> io::Result<impl Iterator<Item = io::Result<String>>> {
+    Ok(bounded_lines(
+        io::BufReader::with_capacity(1024 * 1024, File::open(filename)?),
+        max_bytes,
+    ))
+}
+
+fn bounded_lines(
+    mut reader: impl BufRead,
+    max_bytes: usize,
+) -> impl Iterator<Item = io::Result<String>> {
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let result = (|| {
+            let mut line = Vec::new();
+            loop {
+                let bytes = reader.fill_buf()?;
+                if bytes.is_empty() {
+                    if line.is_empty() {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                let newline = bytes.iter().position(|&b| b == b'\n');
+                let len = newline.map_or(bytes.len(), |i| i + 1);
+                if len > max_bytes - line.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("dump line exceeds {max_bytes} bytes"),
+                    ));
+                }
+                line.extend_from_slice(&bytes[..len]);
+                reader.consume(len);
+                if newline.is_some() {
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    break;
+                }
+            }
+            String::from_utf8(line)
+                .map(Some)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        })();
+        done = !matches!(result, Ok(Some(_)));
+        result.transpose()
+    })
+}
+
+#[test]
+fn bounded_lines_reject_overlong_lines_and_keep_endings_compatible() {
+    let reader = io::BufReader::with_capacity(2, &b"abc\r\nlast"[..]);
+    let lines = bounded_lines(reader, 5)
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(lines, ["abc", "last"]);
+
+    let reader = io::BufReader::with_capacity(2, &b"12345\nnext\n"[..]);
+    let mut lines = bounded_lines(reader, 5);
+    assert_eq!(
+        lines.next().unwrap().unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(lines.next().is_none());
 }
 
 /// Unescape a MySQL/MariaDB string literal (as produced by dump `INSERT`
