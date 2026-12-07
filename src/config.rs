@@ -160,6 +160,11 @@ fn parse_api_key(raw: String) -> String {
     raw
 }
 
+fn parse_postgres_db_name(raw: String) -> String {
+    assert!(!raw.is_empty(), "POSTGRES_DB_NAME must not be empty");
+    raw
+}
+
 /// `MIN_STAGING_RATIO` must be finite and in (0, 1]: 0 (or negative) would
 /// disable the truncated-dump guard entirely.
 fn validate_min_staging_ratio(v: f64) -> f64 {
@@ -184,7 +189,7 @@ impl Config {
 
             sentry_dsn: get_env("SENTRY_DSN"),
 
-            postgres_db_name: get_env("POSTGRES_DB_NAME"),
+            postgres_db_name: parse_postgres_db_name(get_env("POSTGRES_DB_NAME")),
             postgres_host: get_env("POSTGRES_HOST"),
             postgres_port: get_env("POSTGRES_PORT")
                 .parse()
@@ -275,6 +280,12 @@ mod tests {
     #[should_panic(expected = "API_KEY")]
     fn empty_api_key_is_rejected() {
         parse_api_key("   ".to_string());
+    }
+
+    #[test]
+    #[should_panic(expected = "POSTGRES_DB_NAME must not be empty")]
+    fn empty_postgres_db_name_is_rejected() {
+        parse_postgres_db_name(String::new());
     }
 
     #[test]
